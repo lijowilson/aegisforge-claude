@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
+	"github.com/lijowilson/aegisforge-claude/internal/adminauth"
 	"github.com/lijowilson/aegisforge-claude/internal/agentclient"
 	"github.com/lijowilson/aegisforge-claude/internal/api"
 	"github.com/lijowilson/aegisforge-claude/internal/audit"
@@ -23,6 +24,7 @@ import (
 	"github.com/lijowilson/aegisforge-claude/internal/modelgateway"
 	"github.com/lijowilson/aegisforge-claude/internal/policy"
 	"github.com/lijowilson/aegisforge-claude/internal/sandbox"
+	"github.com/lijowilson/aegisforge-claude/internal/settings"
 	"github.com/lijowilson/aegisforge-claude/internal/store"
 	"github.com/lijowilson/aegisforge-claude/internal/tools"
 	"github.com/lijowilson/aegisforge-claude/internal/workflow"
@@ -107,6 +109,7 @@ func Build(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, erro
 
 	// Model gateway.
 	var provider modelgateway.Provider
+	var fakeProvider *modelgateway.FakeProvider
 	switch cfg.ModelProvider {
 	case "fake":
 		fp, ferr := modelgateway.NewFakeProvider(cfg.FakeModelScriptPath)
@@ -115,6 +118,7 @@ func Build(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, erro
 			return nil, ferr
 		}
 		provider = fp
+		fakeProvider = fp
 	default:
 		provider = modelgateway.NewOpenAICompatProvider(cfg.ModelProvider, cfg.ModelBaseURL, cfg.ModelAPIKey, cfg.ModelTimeout,
 			"https://github.com/lijowilson/aegisforge-claude", "AegisForge")
@@ -148,6 +152,64 @@ func Build(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, erro
 	invoker := agentclient.New(cfg.AgentRuntimeURL, cfg.InternalSecret)
 	engine := workflow.NewEngine(cfg, st, ghClient, invoker, sbx, tokens, recorder, m, log)
 
+	// Runtime-editable model settings (admin console). Secrets are encrypted
+	// at rest with AES-256-GCM; production requires AEGIS_ENCRYPTION_KEY.
+	var encKey []byte
+	if cfg.EncryptionKey != "" {
+		k, kerr := settings.ParseEncryptionKey(cfg.EncryptionKey)
+		if kerr != nil {
+			pool.Close()
+			return nil, fmt.Errorf("AEGIS_ENCRYPTION_KEY: %w", kerr)
+		}
+		encKey = k
+	} else {
+		if !cfg.IsDev() {
+			pool.Close()
+			return nil, errors.New("AEGIS_ENCRYPTION_KEY is required outside dev")
+		}
+		encKey = settings.DeriveDevKey(cfg.InternalSecret)
+	}
+	cipher, err := settings.NewCipher(encKey)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	providerFactory := func(name, baseURL, apiKey string) (modelgateway.Provider, error) {
+		switch name {
+		case "fake":
+			if fakeProvider == nil {
+				return nil, errors.New("the fake model provider is not enabled on this server")
+			}
+			return fakeProvider, nil
+		case "openrouter", "openai":
+			if baseURL == "" {
+				if name == "openrouter" {
+					baseURL = "https://openrouter.ai/api/v1"
+				} else {
+					baseURL = "https://api.openai.com/v1"
+				}
+			}
+			return modelgateway.NewOpenAICompatProvider(name, baseURL, apiKey, cfg.ModelTimeout,
+				"https://github.com/lijowilson/aegisforge-claude", "AegisForge"), nil
+		default:
+			return nil, fmt.Errorf("unsupported model provider %q", name)
+		}
+	}
+	settingsSvc := settings.NewService(cfg, st, cipher, gateway, providerFactory, recorder, log)
+	if err := settingsSvc.Bootstrap(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply stored model settings: %w", err)
+	}
+	adminAuth, err := adminauth.New(adminauth.Options{
+		Username: cfg.AdminUser, Password: cfg.AdminPassword, PasswordHash: cfg.AdminPasswordHash,
+		SessionTTL: cfg.SessionTTL, IdleTimeout: cfg.SessionIdleTimeout,
+		MaxAttempts: cfg.LoginMaxAttempts, Window: cfg.LoginWindow,
+	}, st)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("admin auth: %w", err)
+	}
+
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &workflow.RunWorker{Engine: engine})
 	riverClient, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
@@ -162,7 +224,7 @@ func Build(ctx context.Context, cfg config.Config, log *slog.Logger) (*App, erro
 	}
 	engine.SetRiver(riverClient)
 
-	apiServer := api.NewServer(cfg, st, engine, broker, gateway, ghClient, fakeGH, tokens, m, log)
+	apiServer := api.NewServer(cfg, st, engine, broker, gateway, ghClient, fakeGH, tokens, adminAuth, settingsSvc, m, log)
 	public := &http.Server{Addr: cfg.ListenAddr, Handler: apiServer.PublicHandler(), ReadHeaderTimeout: 10 * time.Second}
 	internal := &http.Server{Addr: cfg.InternalListenAddr, Handler: apiServer.InternalHandler(), ReadHeaderTimeout: 10 * time.Second}
 	return &App{Cfg: cfg, Store: st, River: riverClient, Server: public, Internal: internal, Gateway: gateway, FakeGitHub: fakeGH, pool: pool, log: log}, nil

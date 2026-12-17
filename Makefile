@@ -3,7 +3,7 @@ PY := agent-runtime/.venv/bin/python
 PIP := agent-runtime/.venv/bin/pip
 TEST_DB_URL ?= postgres://aegis:aegis@localhost:55432/aegis?sslmode=disable
 
-.PHONY: help build run tidy fmt vet lint test test-unit test-python test-docker e2e sandbox-image venv clean
+.PHONY: help build run tidy fmt vet lint test test-unit test-python test-ui ui-install ui-build ui-demo test-docker e2e sandbox-image venv clean
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -34,6 +34,18 @@ venv: ## Create the Python virtualenv with dev dependencies
 
 test-python: ## Run the Python agent runtime tests
 	$(PY) -m pytest agent-runtime/tests -q
+
+ui-install: ## Install admin console (web/) dependencies
+	cd web && npm ci
+
+ui-build: ## Build the admin console bundle into the Go embed directory
+	cd web && npm run build
+
+test-ui: ## Run admin console tests (Vitest + Testing Library)
+	cd web && npm test
+
+ui-demo: ## Start a seeded local stack to explore the admin console (Ctrl-C to stop)
+	./scripts/ui-demo.sh
 
 test-unit: ## Run Go tests that need neither Postgres nor Docker
 	go test ./... -count=1

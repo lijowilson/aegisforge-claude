@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +28,10 @@ type Config struct {
 }
 
 // Gateway enforces budgets and executes provider calls with retries.
+// The provider and per-role models can be swapped at runtime by the admin
+// console, so access is guarded by mu.
 type Gateway struct {
+	mu       sync.RWMutex
 	provider Provider
 	store    *store.Store
 	metrics  *metrics.Metrics
@@ -55,14 +59,42 @@ func NewGateway(provider Provider, st *store.Store, m *metrics.Metrics, log *slo
 }
 
 // ProviderName returns the configured provider's name.
-func (g *Gateway) ProviderName() string { return g.provider.Name() }
+func (g *Gateway) ProviderName() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.provider.Name()
+}
 
 // ModelForRole returns the configured model id for an agent role.
 func (g *Gateway) ModelForRole(role string) string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.modelForRoleLocked(role)
+}
+
+func (g *Gateway) modelForRoleLocked(role string) string {
 	if m, ok := g.cfg.Models[role]; ok && m != "" {
 		return m
 	}
 	return ""
+}
+
+// Reconfigure atomically swaps the provider and the per-role model map. It is
+// called by the settings service when an administrator saves model settings;
+// in-flight calls keep using the provider they started with.
+func (g *Gateway) Reconfigure(provider Provider, models map[string]string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if provider != nil {
+		g.provider = provider
+	}
+	if len(models) > 0 {
+		next := make(map[string]string, len(models))
+		for k, v := range models {
+			next[k] = v
+		}
+		g.cfg.Models = next
+	}
 }
 
 // ValidateRequest performs cheap structural validation of untrusted agent
@@ -117,7 +149,10 @@ func (g *Gateway) Complete(ctx context.Context, runID uuid.UUID, role string, re
 	if err := ValidateRequest(req); err != nil {
 		return CompletionResponse{}, &RequestError{Message: err.Error()}
 	}
-	model := g.ModelForRole(role)
+	g.mu.RLock()
+	provider := g.provider
+	model := g.modelForRoleLocked(role)
+	g.mu.RUnlock()
 	if model == "" {
 		return CompletionResponse{}, &RequestError{Message: fmt.Sprintf("no model configured for role %q", role)}
 	}
@@ -132,10 +167,10 @@ func (g *Gateway) Complete(ctx context.Context, runID uuid.UUID, role string, re
 	for attempt := 1; attempt <= g.cfg.MaxAttempts; attempt++ {
 		start := g.now()
 		attemptCtx, cancel := context.WithTimeout(ctx, g.cfg.Timeout)
-		resp, err := g.provider.Complete(attemptCtx, model, req, g.cfg.MaxTokens)
+		resp, err := provider.Complete(attemptCtx, model, req, g.cfg.MaxTokens)
 		cancel()
 		if err == nil {
-			return g.charge(ctx, runID, role, model, resp, time.Since(start))
+			return g.charge(ctx, runID, role, provider.Name(), model, resp, time.Since(start))
 		}
 		if ctx.Err() != nil {
 			return CompletionResponse{}, ctx.Err()
@@ -159,7 +194,7 @@ func (g *Gateway) Complete(ctx context.Context, runID uuid.UUID, role string, re
 				delay += time.Duration(rand.Int63n(int64(250 * time.Millisecond)))
 			}
 			g.log.Warn("model provider transient error, retrying",
-				"provider", g.provider.Name(), "model", model, "attempt", attempt, "status", pe.StatusCode, "retry_in", delay.String())
+				"provider", provider.Name(), "model", model, "attempt", attempt, "status", pe.StatusCode, "retry_in", delay.String())
 			select {
 			case <-ctx.Done():
 				return CompletionResponse{}, ctx.Err()
@@ -181,7 +216,7 @@ func (g *Gateway) Complete(ctx context.Context, runID uuid.UUID, role string, re
 	return CompletionResponse{}, fmt.Errorf("%w: %v", ErrModelUnavailable, lastErr)
 }
 
-func (g *Gateway) charge(ctx context.Context, runID uuid.UUID, role, model string, resp CompletionResponse, dur time.Duration) (CompletionResponse, error) {
+func (g *Gateway) charge(ctx context.Context, runID uuid.UUID, role, providerName, model string, resp CompletionResponse, dur time.Duration) (CompletionResponse, error) {
 	cost := resp.Usage.CostUSD
 	if cost <= 0 {
 		cost = g.prices.Cost(model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
@@ -191,7 +226,7 @@ func (g *Gateway) charge(ctx context.Context, runID uuid.UUID, role, model strin
 	}
 	resp.Usage.CostUSD = cost
 	rec := store.ModelCallRecord{
-		RunID: runID, Role: role, Provider: g.provider.Name(), Model: model, RequestID: resp.ID,
+		RunID: runID, Role: role, Provider: providerName, Model: model, RequestID: resp.ID,
 		PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens,
 		CostUSD: cost, DurationMS: int(dur.Milliseconds()), FinishReason: resp.FinishReason,
 	}

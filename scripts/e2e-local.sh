@@ -30,6 +30,11 @@ mkdir -p "$LOG_DIR"
 SHARED_SECRET="e2e-internal-secret-$$-shared"
 ADMIN_TOKEN="e2e-admin-token"
 DATABASE_URL="postgres://aegis:aegis@localhost:${PG_PORT}/aegis?sslmode=disable"
+COOKIE_JAR="$LOG_DIR/cookies.txt"
+rm -f "$COOKIE_JAR"
+# The control plane runs in dev mode, so the admin console uses the documented
+# development defaults (admin / dev-admin-password) and derives the settings
+# encryption key from AEGIS_INTERNAL_SECRET.
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing required tool: $1" >&2; exit 1; }; }
 need docker; need go; need python3; need curl
@@ -108,6 +113,47 @@ health_wait() { # url name
 health_wait "http://127.0.0.1:${AGENT_PORT}/healthz" agent
 health_wait "http://127.0.0.1:${PUB_PORT}/readyz" controlplane
 
+echo "==> admin console & auth smoke checks"
+PUB="http://127.0.0.1:${PUB_PORT}"
+# 1. The embedded React console is served with security headers.
+INDEX_HTML="$(curl -fsS "$PUB/")"
+echo "$INDEX_HTML" | grep -q '<div id="root">' || { echo "E2E FAILED: admin UI index not served" >&2; exit 1; }
+curl -fsSI "$PUB/" | grep -qi '^content-security-policy:.*default-src' || { echo "E2E FAILED: CSP header missing" >&2; exit 1; }
+curl -fsSI "$PUB/" | grep -qi '^x-frame-options: DENY' || { echo "E2E FAILED: X-Frame-Options missing" >&2; exit 1; }
+curl -fsS "$PUB/runs/deep-link" | grep -q '<div id="root">' || { echo "E2E FAILED: SPA fallback not working" >&2; exit 1; }
+# 2. The admin API refuses unauthenticated access and bad credentials.
+CODE="$(curl -s -o /dev/null -w '%{http_code}' "$PUB/api/v1/overview")"
+[ "$CODE" = "401" ] || { echo "E2E FAILED: unauthenticated overview returned $CODE" >&2; exit 1; }
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"admin","password":"not-the-password"}' "$PUB/api/v1/auth/login")"
+[ "$CODE" = "401" ] || { echo "E2E FAILED: wrong credentials returned $CODE" >&2; exit 1; }
+# 3. Sign in with the documented dev default; receive a session cookie + CSRF token.
+LOGIN_JSON="$(curl -fsS -c "$COOKIE_JAR" -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"dev-admin-password"}' "$PUB/api/v1/auth/login")"
+CSRF="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["csrf_token"])' "$LOGIN_JSON")"
+grep -q 'aegis_session' "$COOKIE_JAR" || { echo "E2E FAILED: session cookie not set" >&2; exit 1; }
+echo "    signed in as admin; HttpOnly session cookie + CSRF token issued"
+# 4. Cookie-authenticated admin API works; mutations require the CSRF header.
+curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/overview" | grep -q '"active_runs"' || { echo "E2E FAILED: overview with session failed" >&2; exit 1; }
+curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/repos" | grep -q 'fixture/app' || { echo "E2E FAILED: repos list missing fixture" >&2; exit 1; }
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" -H 'Content-Type: application/json' -d '{"full_name":"acme/no-csrf"}' "$PUB/api/v1/repos")"
+[ "$CODE" = "403" ] || { echo "E2E FAILED: mutation without CSRF returned $CODE (want 403)" >&2; exit 1; }
+# 5. Repository allowlist CRUD from the console API (with CSRF).
+ADD_JSON="$(curl -fsS -b "$COOKIE_JAR" -H "X-Aegis-CSRF: ${CSRF}" -H 'Content-Type: application/json' \
+  -d '{"full_name":"acme/console-added","trigger_label":"af-bot","default_branch":"develop"}' "$PUB/api/v1/repos")"
+REPO_ID="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["repo"]["id"])' "$ADD_JSON")"
+curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/repos" | grep -q 'acme/console-added' || { echo "E2E FAILED: added repo not listed" >&2; exit 1; }
+curl -fsS -b "$COOKIE_JAR" -H "X-Aegis-CSRF: ${CSRF}" -X PATCH -H 'Content-Type: application/json' -d '{"enabled":false}' "$PUB/api/v1/repos/${REPO_ID}" | grep -q '"enabled":false' || { echo "E2E FAILED: repo disable failed" >&2; exit 1; }
+curl -fsS -b "$COOKIE_JAR" -H "X-Aegis-CSRF: ${CSRF}" -X DELETE "$PUB/api/v1/repos/${REPO_ID}" | grep -q '"deleted":true' || { echo "E2E FAILED: repo delete failed" >&2; exit 1; }
+echo "    repository allowlist: add -> disable -> delete verified"
+# 6. Model settings: saved to the database and applied to the gateway at runtime.
+curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/settings/model" | grep -q '"provider":"fake"' || { echo "E2E FAILED: initial model settings wrong" >&2; exit 1; }
+SAVED_MODEL="$(curl -fsS -b "$COOKIE_JAR" -H "X-Aegis-CSRF: ${CSRF}" -X PUT -H 'Content-Type: application/json' \
+  -d '{"provider":"fake","models":{"architect":"demo/architect","developer":"demo/developer","qa":"demo/qa"}}' "$PUB/api/v1/settings/model")"
+echo "$SAVED_MODEL" | grep -q '"source":"database"' || { echo "E2E FAILED: model settings not persisted" >&2; exit 1; }
+STORED_SETTINGS="$(docker exec "$PG_CONTAINER" psql -U aegis -d aegis -tAc "SELECT value FROM settings WHERE key='model'")"
+echo "$STORED_SETTINGS" | grep -q 'demo/developer' || { echo "E2E FAILED: model settings row missing" >&2; exit 1; }
+echo "    model settings saved to database and applied to the gateway at runtime"
+
 echo "==> submitting issue #1 on fixture/app (human trigger)"
 TITLE="$(python3 -c 'import json;print(json.load(open("fixtures/issue.json"))["title"])')"
 BODY="$(python3 -c 'import json;print(json.load(open("fixtures/issue.json"))["body"])')"
@@ -165,6 +211,32 @@ assert pr["files"] == ["calc/calc.go", "calc/calc_test.go"], f"unexpected files:
 assert "Policy gate" in body or "policy gate" in body, "PR body missing policy gate section"
 print()
 print(body)
+PY
+
+
+echo "--- admin console API after the run ---"
+DASH_JSON="$(curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/overview")"
+DETAIL_JSON="$(curl -fsS -b "$COOKIE_JAR" "$PUB/api/v1/runs/${RUN_ID}")"
+python3 - "$DASH_JSON" "$DETAIL_JSON" "$RUN_ID" <<'PY'
+import json, sys
+ov = json.loads(sys.argv[1]); detail = json.loads(sys.argv[2]); run_id = sys.argv[3]
+counts = {s["status"]: s["count"] for s in ov["counts"]["tasks_by_status"]}
+assert counts.get("pr_opened", 0) >= 1, f"overview task counts missing pr_opened: {counts}"
+assert len(ov["daily"]) == 14, "daily chart should have 14 points"
+assert ov["daily"][-1]["runs_started"] >= 1 and ov["daily"][-1]["spend_usd"] > 0, "today's trend bucket is empty"
+roles = {r["role"]: r for r in ov["roles"]}
+for role in ("architect", "developer", "qa"):
+    assert roles[role]["model_calls"] >= 1, f"role stats missing model calls for {role}: {roles[role]}"
+assert any(t["calls"] > 0 for t in ov["tools"]), f"tool stats empty: {ov['tools']}"
+act = detail.get("agent_activity", {})
+assert act.get("model_calls_by_role"), "run detail missing agent activity"
+assert len(act.get("recent_tools", [])) >= 3, f"run detail missing tool calls: {len(act.get('recent_tools', []))}"
+kinds = {a["kind"] for a in detail["artifacts"]}
+assert {"plan", "developer_result", "qa_report", "policy_report", "pr"} <= kinds, f"artifacts missing: {kinds}"
+assert detail["task"]["pr_url"], "run detail missing PR link"
+print(f"    overview: tasks={counts} today_spend=${ov['today']['spend_usd']:.4f} active_runs={len(ov['active_runs'])}")
+print("    roles: " + ", ".join(f"{role}={roles[role]['model_calls']} calls/{roles[role]['tool_calls']} tools" for role in ('architect','developer','qa')))
+print(f"    run {run_id}: {len(act['recent_tools'])} brokered tool calls, {len(kinds)} artifact kinds, PR {detail['task']['pr_url']}")
 PY
 
 if docker ps -a --format '{{.Names}}' | grep -q "^aegis-sbx-${RUN_ID}$"; then

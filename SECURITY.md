@@ -11,6 +11,7 @@ AegisForge runs LLM-driven code changes against real repositories, so the defaul
 | Host | Each attempt runs in a fresh, network-less, read-only, non-root, capability-free container with no host bind mounts and is destroyed at run end. |
 | Budget | Every model call is authorised against per-run USD and call-count caps and a daily USD cap before it is sent; usage is charged even if the caller disconnects. |
 | Audit | Every trigger decision, agent invocation, model call, tool call, policy evaluation, PR and failure is recorded; payloads are secret-redacted. |
+| Admin configuration | Repository allowlist and model-provider/token settings change only through the authenticated admin API (bearer admin token, or session cookie + CSRF). The LLM token is write-only, encrypted at rest with AES-256-GCM, and never returned by any API. Admin mutations are audited. |
 | Human oversight | A person with repository write permission must trigger the work, and a person must review and merge the PR. Protected CI must pass on the PR's exact head commit (configure branch protection). |
 
 ## 2. Threat model and controls
@@ -33,6 +34,12 @@ AegisForge runs LLM-driven code changes against real repositories, so the defaul
 | **Stuck jobs / crash loops** | River leases + rescuer; run timeout; terminal-vs-transient classification; `MaxAttempts=3`; budget persists across attempts so retries cannot bypass it | `workflow/engine.go`, `workflow/args.go` |
 | **Weak deployment secrets** | `AEGIS_ENV=production` refuses default/short admin token or internal secret, missing webhook secret, or missing model API key | `config/config.go` |
 | **Provider refuses / rejects request** | Non-retryable provider errors (bad key, invalid model, safety refusal) end the run cleanly without a PR and without burning retries | `modelgateway/gateway.go`, `api/internal.go` |
+| **Admin console brute force / credential stuffing** | bcrypt (cost 12) password verification with constant-time username compare and always-run hash comparison; generic error responses; per `(client IP, username)` lockout after 5 failures in 15 minutes with `Retry-After`; login success/failure/lockout audited (never the password) | `adminauth/auth.go`, `api/auth.go` |
+| **Admin session theft / replay** | Opaque 256-bit random token; only its SHA-256 is stored in `admin_sessions`; `HttpOnly` + `SameSite=Strict` (+ `Secure` on TLS / `X-Forwarded-Proto=https`) cookie; 12h absolute and 30m sliding idle expiry; logout revokes; expired/revoked rows cleaned on login | `adminauth/auth.go`, `store/admin.go` |
+| **CSRF against the admin console** | Cookie-authenticated state-changing requests (POST/PUT/PATCH/DELETE, including logout) must send the session's CSRF token in `X-Aegis-CSRF`, compared in constant time; `SameSite=Strict` as defence in depth. Bearer-token automation is exempt because browsers never attach that header automatically | `api/auth.go` |
+| **XSS in the console** | React auto-escaping only (no `dangerouslySetInnerHTML`, no `eval`); strict `Content-Security-Policy: default-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`; all assets are same-origin and embedded in the binary (no CDN, inline scripts or third-party fonts); `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` | `web/`, `api/auth.go` |
+| **LLM token leakage from the admin API or database** | Write-only: GET/PUT responses expose only `api_key_configured` and the last 4 characters; the token is encrypted at rest with AES-256-GCM (random nonce per save, authenticated), decrypted only in control-plane memory on startup/save; audit payloads record only `api_key_changed` and last4; never logged | `settings/`, `api/admin.go` |
+| **Unauthorised config change** (listen to a repo, redirect model traffic to another endpoint) | Every `/api/v1/repos*`, `/api/v1/settings/model*`, overview and run endpoint requires the admin bearer token or a valid admin session; model base URLs are validated as http(s); admin actions are audited with `admin:<user>`/`admin:token` actor; production refuses default admin password, missing encryption key, or missing admin token | `api/admin.go`, `api/auth.go`, `config/config.go` |
 
 ## 3. Human oversight (mandatory)
 
@@ -42,7 +49,19 @@ AegisForge runs LLM-driven code changes against real repositories, so the defaul
 4. **PR contains only the scoped change.** One commit whose parent is the pinned base SHA, containing exactly the changed files that passed the diff gate. No force-push, no branch protection bypass (the App should not be an admin), no direct writes to the base branch.
 5. **Recommended branch protection** (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#branch-protection)): require a pull request and at least one human approval from `CODEOWNERS`, require status checks (including the AegisForge policy check), dismiss stale approvals on push, disallow auto-merge for the bot identity, and do not grant the AegisForge GitHub App admin or bypass rights.
 
-## 4. Sandbox hardening in detail
+## 4. Admin console security
+
+The console is served from the same origin as the API (no CORS is enabled). Its authentication is independent of the agent system: the Python runtime's capability tokens cannot reach any admin endpoint, and the admin session cannot be used on the internal agent API.
+
+- **Credentials.** One configured admin identity (`AEGIS_ADMIN_USER`, default `admin`) with either `AEGIS_ADMIN_PASSWORD` or a bcrypt `AEGIS_ADMIN_PASSWORD_HASH` (the plaintext is hashed at startup and only the hash is kept in memory). Password verification uses bcrypt cost 12. Outside `AEGIS_ENV=dev`, a password shorter than 12 characters or the dev default `dev-admin-password`, a missing or weak `AEGIS_ADMIN_TOKEN`, a missing `AEGIS_INTERNAL_SECRET`, and a missing `AEGIS_ENCRYPTION_KEY` are startup errors.
+- **Sessions.** `POST /api/v1/auth/login` issues a 256-bit random token in the `aegis_session` cookie (`HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure` when TLS or `X-Forwarded-Proto: https`, unless `AEGIS_COOKIE_SECURE` overrides). The database stores only `SHA-256(token)` plus the session's CSRF token, timestamps and revocation marker. Sessions expire absolutely after `AEGIS_SESSION_TTL` (12h) and after `AEGIS_SESSION_IDLE_TIMEOUT` (30m) of inactivity. `GET /api/v1/auth/session` reports `authenticated` and the CSRF token; `POST /api/v1/auth/logout` requires the CSRF header and revokes the session.
+- **CSRF.** State-changing requests authenticated by cookie must include `X-Aegis-CSRF` equal to the session's CSRF token. The frontend keeps the CSRF token and the session only in memory/cookie — nothing is stored in `localStorage`.
+- **Brute force.** Failed logins are counted per `(client IP, username)` in a bounded in-memory map; after `AEGIS_LOGIN_MAX_ATTEMPTS` (5) failures within `AEGIS_LOGIN_WINDOW` (15m), further attempts for that key return `429` with `Retry-After` until the window expires (even with the correct password). Successful login resets the counter. Behind a reverse proxy, client IPs are taken from the TCP peer address.
+- **Response hardening.** All public responses include the CSP and hardening headers listed in the threat table; `/api/*` responses are `Cache-Control: no-store`; hashed `/assets/*` are immutable and the SPA `index.html` is `no-cache`.
+- **Encrypted settings.** `PUT /api/v1/settings/model` encrypts a provided API token with AES-256-GCM (`AEGIS_ENCRYPTION_KEY`; in dev derived from `AEGIS_INTERNAL_SECRET`). Only nonce+ciphertext+last4 are stored under `settings.key='model'`. Changing `AEGIS_ENCRYPTION_KEY` makes an existing stored token undecryptable: startup fails with a clear error until the `model` settings row is removed/reset and the token re-entered in the console (`DELETE FROM settings WHERE key='model'`). Keep the key backed up with the database.
+- **What the console can do.** Manage the repository allowlist (add/disable/delete; delete is refused while tasks reference the repo), view dashboard analytics and run details/artifacts, and configure model provider/base URL/per-role models/API token. It cannot merge, approve or deploy anything, and it cannot view the stored token or run shell commands.
+
+## 5. Sandbox hardening in detail
 
 Flags applied at `docker create` (`internal/sandbox/docker.go`):
 
@@ -58,18 +77,22 @@ Flags applied at `docker create` (`internal/sandbox/docker.go`):
 
 The sandbox image (`sandbox/Dockerfile`) is only a toolchain carrier (Go 1.25, Python 3, Node/npm, git, make, bash, tar). Replace it with your organisation's pinned, scanned image if needed. Note that `bash`/`git` exist in the image for legitimate build scripts but the platform denylist prevents the agent from invoking them as top-level commands.
 
-## 5. Operational security requirements
+## 6. Operational security requirements
 
 - **The control plane host is privileged.** It can talk to the Docker daemon, the database, GitHub and the model provider. Run it on a dedicated host/VM or a dedicated orchestration namespace; do not co-locate unrelated workloads. Consider a Docker socket proxy that only exposes the subset of container endpoints used (`create`, `start`, `exec`, `inspect`, `rm`, `image` inspect).
 - **Keep the internal API private.** `AEGIS_INTERNAL_LISTEN_ADDR` (:8081) must not be exposed to the internet. In Compose it is only on the bridge network. Restrict network access so only the Python runtime can reach it; use TLS/mTLS or a service mesh if the runtime is placed on another host.
+- **Terminate TLS in front of the admin console.** Put a reverse proxy in front of `:8080` so the session cookie gets `Secure` (the server sets it automatically when `X-Forwarded-Proto: https` is present, or force it with `AEGIS_COOKIE_SECURE=true`). The admin API and console are not meant to be served over plain internet HTTP.
+- **Serve the console on a restricted hostname** if possible (reverse-proxy allowlist / VPN / SSO in front) and never expose `:8081`. There is no CORS, so the console only works same-origin.
+- **Encryption key hygiene.** Generate `AEGIS_ENCRYPTION_KEY` with `openssl rand -base64 32`, store it in your secret manager, and back it up with the database. Rotating it invalidates a UI-saved LLM token (the server refuses to start with a clear error until the `model` settings row is reset and the token re-entered).
+- **Admin password.** Set a strong `AEGIS_ADMIN_PASSWORD` or a bcrypt `AEGIS_ADMIN_PASSWORD_HASH`; never keep the dev defaults `admin` / `dev-admin-password` outside local development. Keep `AEGIS_ADMIN_TOKEN` in automation secret stores only.
 - **Run the Python runtime with no credentials.** Its container in `docker-compose.yml` is read-only, non-root, cap-drop ALL, tmpfs `/tmp`, and its only environment secret is `AEGIS_INVOKE_SECRET`.
 - **Database.** Use a dedicated role; in production restrict `audit_events`, `model_calls` and `tool_invocations` to INSERT/SELECT for the application role (no UPDATE/DELETE) to make the trail append-only at the database level. Back up regularly.
 - **GitHub credential scope.** Prefer a GitHub App installed only on allowlisted repositories with permissions: Issues (read/write), Contents (read/write), Pull requests (read/write), Metadata (read), and no Administration, Workflows, Actions, Deployments, Environments, or Organization permissions. Subscribe only to the `issues` event. If using a PAT, limit it to the allowlisted repositories with the same scopes.
 - **Webhook secret** must be high-entropy; rotate by updating both GitHub and `AEGIS_WEBHOOK_SECRET`.
 - **Model key** should be a dedicated key with a spend limit at the provider in addition to AegisForge's daily cap.
-- **Rotate** `AEGIS_ADMIN_TOKEN` and `AEGIS_INTERNAL_SECRET` regularly; rotating the internal secret invalidates all outstanding capability tokens and requires restarting both Go and Python with the new value.
+- **Rotate** `AEGIS_ADMIN_TOKEN`, `AEGIS_ADMIN_PASSWORD`, `AEGIS_INTERNAL_SECRET` and the model token regularly; rotating the internal secret invalidates all outstanding capability tokens and requires restarting both Go and Python with the new value.
 
-## 6. Known limitations and residual risks
+## 7. Known limitations and residual risks
 
 - **Model provider data flow:** issue text, manifests and repository files read by the agent are sent to the configured model provider. Do not enable AegisForge on repositories whose contents may not be sent to that provider. Use a provider with appropriate retention terms.
 - **LLM judgement is not a security boundary:** QA approval is an automated review, not a guarantee of correctness; the human reviewer and protected CI remain authoritative.
@@ -81,7 +104,9 @@ The sandbox image (`sandbox/Dockerfile`) is only a toolchain carrier (Go 1.25, P
 - **Single-replica assumption:** River supports multiple workers, but `RunWorker` concurrency is coordinated through Postgres advisory locks and `runs` rows; horizontal scale-out is untested.
 - **No content signing / SLSA provenance yet** on generated commits; recommended next step (see ARCHITECTURE §10).
 - **Prompt-injection detection is not attempted:** the design assumes injection will occur and relies on deterministic controls (jail, allowlist, diff gate, sandbox, no merge).
+- **Single admin identity:** the console has one configured admin account shared by operators; there are no per-user accounts, roles (viewer vs operator), MFA or SSO yet (ARCHITECTURE §10). Admin actions are audited with `admin:<username>` / `admin:token`, which is the single identity unless you front the console with your own SSO proxy.
+- **Login rate limiting is in-memory per process:** limits reset on restart and are per control-plane instance; protect the login endpoint with an edge rate limit too if it is internet-facing.
 
-## 7. Reporting a vulnerability
+## 8. Reporting a vulnerability
 
 Please report suspected vulnerabilities privately to the repository maintainers (GitHub Security Advisory on this repository) rather than opening a public issue. Include reproduction steps and affected components (control plane, agent runtime, sandbox policy).

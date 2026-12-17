@@ -54,7 +54,10 @@ A modular monolith: one binary, one deployable, explicit package boundaries.
 | Package | Responsibility |
 |---|---|
 | `config` | Environment-driven configuration, production secret validation |
-| `api` | Public router: GitHub webhook (HMAC, allowlist, label, permission, rate limits), admin API (`/api/v1/*`), health, metrics. Internal router: `model/complete` and `tools/execute`, authenticated by capability tokens |
+| `api` | Public router: GitHub webhook (HMAC, allowlist, label, permission, rate limits), admin-auth endpoints, admin API (`/api/v1/*`: tasks, runs, repos, model settings, overview), health, metrics, embedded SPA fallback. Internal router: `model/complete` and `tools/execute`, authenticated by capability tokens |
+| `adminauth` | Admin console authentication: bcrypt password verification, opaque session tokens stored only as SHA-256, per-session CSRF tokens, sliding idle expiry, in-memory login rate limiter / lockout |
+| `settings` | Runtime-editable model configuration: validates provider/base URL/model ids, encrypts the LLM API token with AES-256-GCM before persisting, applies changes to the model gateway without a restart, never returns the token |
+| `webui` | Serves the embedded React admin console bundle with SPA fallback and cache headers |
 | `workflow` | River worker and durable engine. Steps: `sandbox → planning → developing ↔ reviewing → evaluating → publishing`. Owns checkpoints, retry classification, workspace replay, PR body generation, finalization |
 | `agentclient` | HTTP client implementing the Go half of `docs/AGENT_PROTOCOL.md` |
 | `tools` | Tool broker: role allowlist, path jail, protected-path and size checks, command allowlist, output caps, sandbox execution, recording to `tool_invocations` |
@@ -62,7 +65,7 @@ A modular monolith: one binary, one deployable, explicit package boundaries.
 | `policy` | Pure deterministic safety logic: manifest parsing/validation, path cleaning, glob protections, diff computation and gate, secret redaction, capability token mint/verify |
 | `sandbox` | `Sandbox` interface, hardened `DockerSandbox`, in-memory `MemorySandbox` for tests |
 | `github` | `Client` interface (no merge method), REST implementation (Git App installation tokens preferred, PAT fallback), in-memory `FakeClient` serving fixture tarballs, webhook signature verification |
-| `store` | pgx access layer, transactional helpers, embedded SQL migrations, River schema migration |
+| `store` | pgx access layer, transactional helpers, embedded SQL migrations, River schema migration; admin sessions/settings, repository CRUD, analytics queries (daily/role/tool stats, runs-with-task, per-run activity) |
 | `audit` | Append-only audit recorder with redaction, written with a non-cancellable context so failure records always land |
 | `metrics` | Dependency-free Prometheus counters (`/metrics`) |
 
@@ -90,6 +93,8 @@ It has **no** database driver, GitHub client, model SDK, or API key, and holds n
 | `tool_invocations` | Every tool call: args (redacted), ok, error code, exit code, duration, output size; successful `write_file`/`delete_file` rows double as the workspace replay log |
 | `audit_events` | Append-only business-level events (actor, action, payload) |
 | `webhook_deliveries` | Delivery-id dedupe |
+| `admin_sessions` | Admin console sessions: SHA-256 of the random session token, username, per-session CSRF token, created/last-seen/expiry/revoked timestamps (the raw cookie value is never stored) |
+| `settings` | Runtime configuration keyed by name (`model`): provider, base URL, per-role model ids, AES-256-GCM-encrypted API token, last4 hint, updated_by/updated_at |
 
 River creates and owns its own tables in the same database; jobs are inserted **in the same transaction** as the task and run rows, so a webhook can never create a run without a job or vice versa.
 
@@ -113,6 +118,50 @@ docker create --name aegis-sbx-<id> [--runtime=runsc] \
 - **File operations:** validated relative paths; writes via a fixed `sh -c 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'` wrapper where the path is a positional argument (no interpolation).
 - **Diffing:** Go tars the workspace back and compares it with the base snapshot (line-level LCS for added/deleted counts, binary detection).
 - **gVisor:** install `runsc` as a Docker runtime and set `AEGIS_SANDBOX_RUNTIME=runsc`; nothing else changes. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#gvisor).
+
+### 3.5 Admin console and runtime configuration
+
+The admin console is a React + TypeScript + Vite single-page app (`web/`) whose production bundle is written into `internal/webui/dist` and embedded in the Go binary with `go:embed`. It is served by the public router under `GET /` with an SPA fallback for client routes; unknown `/api/*` paths return JSON 404. Recharts renders the dashboard visuals as SVG (no external CDN or fonts; the CSP allows only `'self'`).
+
+```mermaid
+flowchart LR
+    B[Browser SPA<br/>session cookie + X-Aegis-CSRF] -->|/api/v1/auth/login| A[Go api: adminauth]
+    B -->|/api/v1/repos · /settings/model · /overview · /runs| R[requireAdmin]
+    R -->|bearer admin token or cookie session + CSRF| H[handlers]
+    H --> S[(PostgreSQL: repos, settings, admin_sessions, tasks, runs, model_calls, tool_invocations)]
+    H -->|UpdateModel: encrypt key, validate, persist| G[modelgateway.Reconfigure<br/>provider + per-role models swapped atomically]
+    H -->|AES-256-GCM decrypt on startup| G2[settings.Bootstrap]
+```
+
+**Pages**
+
+- *Login*: username/password form → `POST /api/v1/auth/login`. The returned CSRF token is kept only in memory; the session is an `HttpOnly`, `SameSite=Strict` cookie (plus `Secure` when served over TLS / `X-Forwarded-Proto=https`).
+- *Dashboard*: polls `GET /api/v1/overview` every 3s (paused while the tab is hidden): task/run status counts, today's spend vs the daily budget, 14-day runs-started/failed + spend composed chart, task-status donut, per-role model/tool call chart and table, tool-usage chart with denials, live cards for each active run showing the pipeline diagram (current stage highlighted) plus recent runs.
+- *Runs*: `GET /api/v1/runs?active=true|false` with filter tabs.
+- *Run detail*: polls `GET /api/v1/runs/{id}` and `/audit`; renders the six-stage pipeline diagram (sandbox → plan → develop → review → policy gate → PR) with done/active/failed/pending states derived from `status`/`step`/`error_code` (`web/src/pipeline.ts`), per-role activity cards (`agent_activity.model_calls_by_role`), the latest brokered tool calls, and artifact cards for the plan, developer result(s), QA report(s) with checks + executed commands, policy report and PR (or a clear “no PR” explanation for failed runs), plus the full audit timeline.
+- *Settings*: repository allowlist CRUD (`GET/POST /api/v1/repos`, `PATCH/DELETE /api/v1/repos/{id}`) and model settings (`GET/PUT /api/v1/settings/model`). Deleting a repository referenced by tasks is refused (history must stay intact) — disable it instead.
+
+**Admin API authentication (`requireAdmin`)**
+
+Two modes are accepted, matching the two kinds of callers:
+
+1. `Authorization: Bearer <AEGIS_ADMIN_TOKEN>` for CLI/automation (the token is not ambient in browsers, so no CSRF header is required).
+2. The session cookie from `/api/v1/auth/login`. Any non-GET request in this mode must also send `X-Aegis-CSRF` equal to the session's CSRF token (constant-time compared). `/logout` enforces the same check when a live cookie is present.
+
+Login hardening: generic errors for bad user or password (bcrypt comparison always runs to equalise timing), lockout after `AEGIS_LOGIN_MAX_ATTEMPTS` failures per `(client IP, username)` for `AEGIS_LOGIN_WINDOW`, `Retry-After` on 429, and audit events for success/failure/lockout. Sessions expire after `AEGIS_SESSION_TTL` or `AEGIS_SESSION_IDLE_TIMEOUT`; the idle timestamp slides at most once per 30s of writes; logout and expiry cleanup remove/revoke rows. Every public response gets CSP (`default-src 'self'`, `frame-ancestors 'none'`, …), `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; `/api/*` is `Cache-Control: no-store`.
+
+**Runtime model settings (`settings.Service`)**
+
+- Persisted under `settings.key = 'model'` as `{provider, base_url, models{architect,developer,qa}, api_key_enc{nonce,ciphertext}, api_key_last4}`. The token is encrypted with AES-256-GCM (`AEGIS_ENCRYPTION_KEY`, 32 bytes base64; in dev it is derived from `AEGIS_INTERNAL_SECRET`). It is never returned by any endpoint — the view reports `api_key_configured` and the last four characters only.
+- Updating without re-entering the token keeps the saved one (or the environment key); switching providers requires an effective key (except the dev-only `fake` provider). Validation failures return 422 with a specific message.
+- On save, a provider is built from the new settings and `gateway.Reconfigure(provider, models)` swaps provider + per-role models under a mutex; in-flight model calls finish with the provider they started on. Startup calls `settings.Bootstrap` so saved settings survive restarts and take precedence over `AEGIS_MODEL_*` environment defaults. Audit records `settings.model_updated` (provider, models, last4, whether the key changed) without key material.
+- `AEGIS_MODEL_PROVIDER=fake` builds the deterministic scripted provider; the fake provider cannot be selected from the UI outside `AEGIS_ENV=dev`.
+
+**Repositories**
+
+Environment-seeded allowlisted repos (`AEGIS_ALLOWED_REPOS`) are upserted at startup; runtime-managed repos live in the same `repos` table, so both appear in the console. Full names must be `owner/name`; trigger labels 1–50 printable chars; default branches validated as safe git branch names. Each mutation (`repo.added`, `repo.updated`, `repo.removed`) is audited with the admin actor.
+
+**Testing the UI:** Vitest + Testing Library cover the API client (CSRF header behaviour, error mapping, 401 handling), pipeline/format logic, login flow, dashboard rendering and empty/error states, run detail (success/failed/active variants), settings (repo CRUD, CSRF, key write-only semantics, validation errors) and end-to-end app routing with a scripted `fetch`. `scripts/e2e-local.sh` additionally drives the real server with curl: login, cookie + CSRF enforcement, repo add/disable/delete, model settings persistence, and post-run overview/run-detail analytics.
 
 ## 4. End-to-end workflow
 
@@ -218,6 +267,7 @@ The starting plan was *Go modular monolith control plane + Python shared agent r
 8. **Model gateway defaults to OpenRouter (OpenAI-compatible) with a conservative pricing table.** One provider client covers OpenRouter and any compatible endpoint, so adding a vendor is configuration, not code. Unknown models are charged at a deliberately high fallback rate; OpenRouter's reported `usage.cost` is preferred when present. Budget authorisation happens before the call under a row lock and usage is charged even if the caller disconnects.
 9. **Merge is removed from the type system, not by convention.** `github.Client` has no merge/approve/deploy method and a Go test asserts neither the interface nor the package source mentions GitHub's merge endpoints.
 10. **Per-repo concurrency via Postgres advisory locks.** Ingest serialises per repo/issue and tries to start the run under a repo-scoped advisory lock in `TryStartRun`, closing the check-then-act race between two workers.
+11. **Runtime configuration instead of env-only operators.** Repositories and model settings (including the LLM token) can be managed from an embedded admin console. This is safe only because it is backed by a real auth model — bcrypt passwords, hashed revocable session tokens in HttpOnly SameSite=Strict cookies, per-session CSRF tokens, login lockout and security headers — and because secrets are encrypted at rest (AES-256-GCM) and write-only over the API; the gateway is reconfigured atomically under a mutex so no restart is needed. The existing bearer admin token remains for automation, and all admin mutations are audited.
 
 ### Language and datastore choices, revisited
 
@@ -252,7 +302,7 @@ The starting plan was *Go modular monolith control plane + Python shared agent r
 
 ## 10. Roadmap
 
-- **Live dashboard** (read-only) over `/api/v1` run/audit data for maintainers.
+- **Multi-user admin accounts** (currently a single configured admin identity): per-user passwords/SSO, roles (viewer vs operator), session listing and revocation.
 - **GitHub App onboarding:** automatic installation → repo allowlist, per-installation tokens, webhook signature per installation.
 - **Richer sandbox images / dependency caches:** pre-baked module caches or vendored dependency mirrors so ecosystems beyond stdlib-only builds test offline.
 - **Risk-tiered human gates:** e.g. require a maintainer comment approval before a PR for `risk: high` plans.

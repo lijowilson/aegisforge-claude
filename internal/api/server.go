@@ -9,7 +9,6 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,28 +20,33 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/lijowilson/aegisforge-claude/internal/adminauth"
 	"github.com/lijowilson/aegisforge-claude/internal/config"
 	"github.com/lijowilson/aegisforge-claude/internal/github"
 	"github.com/lijowilson/aegisforge-claude/internal/metrics"
 	"github.com/lijowilson/aegisforge-claude/internal/modelgateway"
 	"github.com/lijowilson/aegisforge-claude/internal/policy"
+	"github.com/lijowilson/aegisforge-claude/internal/settings"
 	"github.com/lijowilson/aegisforge-claude/internal/store"
 	"github.com/lijowilson/aegisforge-claude/internal/tools"
+	"github.com/lijowilson/aegisforge-claude/internal/webui"
 	"github.com/lijowilson/aegisforge-claude/internal/workflow"
 )
 
 // Server holds the API dependencies.
 type Server struct {
-	cfg     config.Config
-	store   *store.Store
-	engine  *workflow.Engine
-	broker  *tools.Broker
-	gateway *modelgateway.Gateway
-	gh      github.Client
-	fakeGH  *github.FakeClient
-	tokens  *policy.TokenManager
-	metrics *metrics.Metrics
-	log     *slog.Logger
+	cfg      config.Config
+	store    *store.Store
+	engine   *workflow.Engine
+	broker   *tools.Broker
+	gateway  *modelgateway.Gateway
+	gh       github.Client
+	fakeGH   *github.FakeClient
+	tokens   *policy.TokenManager
+	metrics  *metrics.Metrics
+	log      *slog.Logger
+	auth     *adminauth.Authenticator
+	settings *settings.Service
 }
 
 // NewServer constructs the API server.
@@ -55,26 +59,51 @@ func NewServer(
 	gh github.Client,
 	fakeGH *github.FakeClient,
 	tokens *policy.TokenManager,
+	auth *adminauth.Authenticator,
+	settingsSvc *settings.Service,
 	m *metrics.Metrics,
 	log *slog.Logger,
 ) *Server {
-	return &Server{cfg: cfg, store: st, engine: engine, broker: broker, gateway: gateway, gh: gh, fakeGH: fakeGH, tokens: tokens, metrics: m, log: log}
+	return &Server{cfg: cfg, store: st, engine: engine, broker: broker, gateway: gateway, gh: gh, fakeGH: fakeGH, tokens: tokens, auth: auth, settings: settingsSvc, metrics: m, log: log}
 }
 
-// PublicHandler builds the public router.
+// PublicHandler builds the public router: webhooks, health/metrics, admin
+// authentication, the admin API (bearer token or session cookie + CSRF) and
+// the embedded admin console SPA.
 func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.Handle("GET /metrics", s.metrics.Handler())
 	mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
-	mux.HandleFunc("POST /api/v1/tasks", s.admin(s.handleCreateTask))
-	mux.HandleFunc("GET /api/v1/tasks/{id}", s.admin(s.handleGetTask))
-	mux.HandleFunc("GET /api/v1/runs/{id}", s.admin(s.handleGetRun))
-	mux.HandleFunc("GET /api/v1/runs/{id}/artifacts", s.admin(s.handleListArtifacts))
-	mux.HandleFunc("GET /api/v1/runs/{id}/audit", s.admin(s.handleListAudit))
-	mux.HandleFunc("GET /api/v1/pull-requests", s.admin(s.handleListPullRequests))
-	return recoverMiddleware(s.log, mux)
+
+	// Admin console authentication.
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/v1/auth/session", s.handleSession)
+
+	// Admin API.
+	mux.HandleFunc("POST /api/v1/tasks", s.requireAdmin(s.handleCreateTask))
+	mux.HandleFunc("GET /api/v1/tasks/{id}", s.requireAdmin(s.handleGetTask))
+	mux.HandleFunc("GET /api/v1/runs", s.requireAdmin(s.handleListRuns))
+	mux.HandleFunc("GET /api/v1/runs/{id}", s.requireAdmin(s.handleGetRun))
+	mux.HandleFunc("GET /api/v1/runs/{id}/artifacts", s.requireAdmin(s.handleListArtifacts))
+	mux.HandleFunc("GET /api/v1/runs/{id}/audit", s.requireAdmin(s.handleListAudit))
+	mux.HandleFunc("GET /api/v1/pull-requests", s.requireAdmin(s.handleListPullRequests))
+	mux.HandleFunc("GET /api/v1/runs/{id}/activity", s.requireAdmin(s.handleGetRunActivity))
+
+	// Runtime configuration (admin console).
+	mux.HandleFunc("GET /api/v1/repos", s.requireAdmin(s.handleListRepos))
+	mux.HandleFunc("POST /api/v1/repos", s.requireAdmin(s.handleCreateRepo))
+	mux.HandleFunc("PATCH /api/v1/repos/{id}", s.requireAdmin(s.handleUpdateRepo))
+	mux.HandleFunc("DELETE /api/v1/repos/{id}", s.requireAdmin(s.handleDeleteRepo))
+	mux.HandleFunc("GET /api/v1/settings/model", s.requireAdmin(s.handleGetModelSettings))
+	mux.HandleFunc("PUT /api/v1/settings/model", s.requireAdmin(s.handlePutModelSettings))
+	mux.HandleFunc("GET /api/v1/overview", s.requireAdmin(s.handleOverview))
+
+	// Embedded admin console (single-page app) for every remaining GET route.
+	mux.Handle("GET /", webui.Handler())
+	return recoverMiddleware(s.log, securityHeaders(mux))
 }
 
 // InternalHandler builds the internal router used by the Python runtime.
@@ -100,17 +129,6 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
-}
-
-func (s *Server) admin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		tok := bearerToken(r)
-		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
-		next(w, r)
-	}
 }
 
 func bearerToken(r *http.Request) string {
@@ -279,11 +297,29 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		}
 		artifacts = append(artifacts, entry)
 	}
-	out := map[string]any{"run": runDTO(run), "artifacts": artifacts}
+	out := map[string]any{"run": runDTO(run), "artifacts": artifacts, "agent_activity": s.runActivityDTO(r, id)}
 	if task, terr := s.store.GetTask(r.Context(), run.TaskID); terr == nil {
 		out["task"] = taskDTO(task)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleGetRunActivity returns the per-role model and tool activity for a run.
+func (s *Server) handleGetRunActivity(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid run id"})
+		return
+	}
+	if _, err := s.store.GetRun(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load run"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.runActivityDTO(r, id))
 }
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {

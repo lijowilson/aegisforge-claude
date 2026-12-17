@@ -30,6 +30,17 @@ type Config struct {
 	InternalSecret     string
 	AgentRuntimeURL    string
 
+	// Admin console authentication and settings encryption.
+	AdminUser          string
+	AdminPassword      string
+	AdminPasswordHash  string
+	EncryptionKey      string
+	SessionTTL         time.Duration
+	SessionIdleTimeout time.Duration
+	CookieSecure       string // "auto" | "true" | "false"
+	LoginMaxAttempts   int
+	LoginWindow        time.Duration
+
 	AllowedRepos         []string
 	TriggerLabelDefault  string
 	MinTriggerPermission string
@@ -155,6 +166,16 @@ func Load() (Config, error) {
 	c.InternalSecret = get("AEGIS_INTERNAL_SECRET", "dev-internal-secret-change-me")
 	c.AgentRuntimeURL = strings.TrimRight(get("AEGIS_AGENT_RUNTIME_URL", "http://127.0.0.1:8090"), "/")
 
+	c.AdminUser = get("AEGIS_ADMIN_USER", "admin")
+	c.AdminPassword = get("AEGIS_ADMIN_PASSWORD", "dev-admin-password")
+	c.AdminPasswordHash = get("AEGIS_ADMIN_PASSWORD_HASH", "")
+	c.EncryptionKey = get("AEGIS_ENCRYPTION_KEY", "")
+	c.SessionTTL = getDur("AEGIS_SESSION_TTL", 12*time.Hour)
+	c.SessionIdleTimeout = getDur("AEGIS_SESSION_IDLE_TIMEOUT", 30*time.Minute)
+	c.CookieSecure = strings.ToLower(get("AEGIS_COOKIE_SECURE", "auto"))
+	c.LoginMaxAttempts = getInt("AEGIS_LOGIN_MAX_ATTEMPTS", 5)
+	c.LoginWindow = getDur("AEGIS_LOGIN_WINDOW", 15*time.Minute)
+
 	c.AllowedRepos = splitList(get("AEGIS_ALLOWED_REPOS", ""))
 	c.TriggerLabelDefault = get("AEGIS_TRIGGER_LABEL", "aegisforge")
 	c.MinTriggerPermission = get("AEGIS_MIN_TRIGGER_PERMISSION", "write")
@@ -234,6 +255,12 @@ func Load() (Config, error) {
 	if c.Env != "dev" {
 		if c.AdminToken == "dev-admin-token" || c.AdminToken == "" {
 			errs = append(errs, errors.New("AEGIS_ADMIN_TOKEN must be set to a strong secret outside dev"))
+		}
+		if c.AdminPasswordHash == "" && (c.AdminPassword == "dev-admin-password" || len(c.AdminPassword) < 12) {
+			errs = append(errs, errors.New("AEGIS_ADMIN_PASSWORD (>= 12 chars) or AEGIS_ADMIN_PASSWORD_HASH must be set outside dev"))
+		}
+		if c.EncryptionKey == "" {
+			errs = append(errs, errors.New("AEGIS_ENCRYPTION_KEY must be set outside dev (base64-encoded 32-byte key)"))
 		}
 		if c.InternalSecret == "dev-internal-secret-change-me" || len(c.InternalSecret) < 16 {
 			errs = append(errs, errors.New("AEGIS_INTERNAL_SECRET must be set (>=16 chars) outside dev"))

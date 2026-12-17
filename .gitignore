@@ -13,6 +13,11 @@ dist/
 .e2e-logs/
 *.log
 
+# Node (admin console)
+node_modules/
+web/node_modules/
+.vite/
+
 # Python
 **/.venv/
 **/__pycache__/
@@ -24,3 +29,6 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Claude Code local settings
+.claude/settings.local.json

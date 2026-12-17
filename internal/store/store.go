@@ -125,9 +125,9 @@ func (s *Store) UpsertRepo(ctx context.Context, fullName, triggerLabel, defaultB
 func (s *Store) GetRepo(ctx context.Context, fullName string) (*Repo, error) {
 	var r Repo
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, full_name, enabled, trigger_label, default_branch, COALESCE(manifest, 'null'::jsonb), manifest_sha
+		SELECT id, full_name, enabled, trigger_label, default_branch, COALESCE(manifest, 'null'::jsonb), manifest_sha, created_at, updated_at
 		FROM repos WHERE full_name=$1`, fullName).
-		Scan(&r.ID, &r.FullName, &r.Enabled, &r.TriggerLabel, &r.DefaultBranch, &r.Manifest, &r.ManifestSHA)
+		Scan(&r.ID, &r.FullName, &r.Enabled, &r.TriggerLabel, &r.DefaultBranch, &r.Manifest, &r.ManifestSHA, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

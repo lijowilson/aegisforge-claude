@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
+	"github.com/lijowilson/aegisforge-claude/internal/adminauth"
 	"github.com/lijowilson/aegisforge-claude/internal/agentclient"
 	"github.com/lijowilson/aegisforge-claude/internal/api"
 	"github.com/lijowilson/aegisforge-claude/internal/audit"
@@ -28,6 +29,7 @@ import (
 	"github.com/lijowilson/aegisforge-claude/internal/modelgateway"
 	"github.com/lijowilson/aegisforge-claude/internal/policy"
 	"github.com/lijowilson/aegisforge-claude/internal/sandbox"
+	"github.com/lijowilson/aegisforge-claude/internal/settings"
 	"github.com/lijowilson/aegisforge-claude/internal/store"
 	"github.com/lijowilson/aegisforge-claude/internal/testutil"
 	"github.com/lijowilson/aegisforge-claude/internal/tools"
@@ -44,6 +46,9 @@ type apiHarness struct {
 	pub      http.Handler
 	internal http.Handler
 	pool     *pgxpool.Pool
+	gateway  *modelgateway.Gateway
+	settings *settings.Service
+	auth     *adminauth.Authenticator
 }
 
 func newAPIHarness(t *testing.T) *apiHarness {
@@ -92,8 +97,31 @@ func newAPIHarness(t *testing.T) *apiHarness {
 		Models:         map[string]string{"architect": "fake/a", "developer": "fake/d", "qa": "fake/q"},
 		DailyBudgetUSD: 10,
 	})
-	srv := api.NewServer(cfg, st, engine, broker, gateway, gh, gh, tokens, m, log)
-	return &apiHarness{cfg: cfg, st: st, gh: gh, sbx: sbx, tokens: tokens, engine: engine, pub: srv.PublicHandler(), internal: srv.InternalHandler(), pool: pool}
+	cipher, err := settings.NewCipher(settings.DeriveDevKey(cfg.InternalSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := func(name, baseURL, apiKey string) (modelgateway.Provider, error) {
+		switch name {
+		case "fake":
+			return provider, nil
+		default:
+			return modelgateway.NewOpenAICompatProvider(name, baseURL, apiKey, 5*time.Second, "", ""), nil
+		}
+	}
+	settingsSvc := settings.NewService(cfg, st, cipher, gateway, factory, rec, log)
+	if err := settingsSvc.Bootstrap(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := adminauth.New(adminauth.Options{
+		Username: "admin", Password: "test-admin-password-123", BcryptCost: 4,
+		SessionTTL: time.Hour, IdleTimeout: 10 * time.Minute, MaxAttempts: 3, Window: time.Minute,
+	}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(cfg, st, engine, broker, gateway, gh, gh, tokens, auth, settingsSvc, m, log)
+	return &apiHarness{cfg: cfg, st: st, gh: gh, sbx: sbx, tokens: tokens, engine: engine, pub: srv.PublicHandler(), internal: srv.InternalHandler(), pool: pool, gateway: gateway, settings: settingsSvc, auth: auth}
 }
 
 type webhookIssue struct {

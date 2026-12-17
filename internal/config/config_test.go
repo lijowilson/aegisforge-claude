@@ -10,6 +10,7 @@ func clearAegisEnv(t *testing.T) {
 		"AEGIS_MIN_TRIGGER_PERMISSION", "AEGIS_GITHUB_MODE", "AEGIS_GITHUB_TOKEN", "GITHUB_TOKEN", "AEGIS_WEBHOOK_SECRET",
 		"AEGIS_FAKE_REPOS", "AEGIS_MODEL_PROVIDER", "AEGIS_MODEL_API_KEY", "OPENROUTER_API_KEY", "AEGIS_FAKE_MODEL_SCRIPT",
 		"AEGIS_RUN_BUDGET_USD", "AEGIS_MAX_CONCURRENT_RUNS", "AEGIS_SANDBOX_RUNTIME",
+		"AEGIS_ADMIN_USER", "AEGIS_ADMIN_PASSWORD", "AEGIS_ADMIN_PASSWORD_HASH", "AEGIS_ENCRYPTION_KEY",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -46,6 +47,12 @@ func TestLoadProductionRequiresSecrets(t *testing.T) {
 	t.Setenv("AEGIS_INTERNAL_SECRET", "a-strong-internal-secret-123")
 	t.Setenv("AEGIS_WEBHOOK_SECRET", "webhook-secret")
 	t.Setenv("AEGIS_MODEL_API_KEY", "sk-or-v1-test")
+	// Without admin password and encryption key, production still fails.
+	if _, err := Load(); err == nil {
+		t.Fatal("production config without admin password / encryption key must fail")
+	}
+	t.Setenv("AEGIS_ADMIN_PASSWORD", "correct-horse-battery-staple")
+	t.Setenv("AEGIS_ENCRYPTION_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("complete production config rejected: %v", err)

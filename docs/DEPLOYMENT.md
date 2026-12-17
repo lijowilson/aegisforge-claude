@@ -108,7 +108,16 @@ All variables are read by the **control plane** unless marked *agent runtime*.
 | `AEGIS_LISTEN_ADDR` | `:8080` | Public API/webhooks |
 | `AEGIS_INTERNAL_LISTEN_ADDR` | `:8081` | Internal API for the Python runtime; keep private |
 | `AEGIS_DATABASE_URL` | local dev DSN | pgx connection string |
-| `AEGIS_ADMIN_TOKEN` | `dev-admin-token` | Bearer token for `/api/v1/*` |
+| `AEGIS_ADMIN_TOKEN` | `dev-admin-token` | Bearer token for `/api/v1/*` (CLI / automation) |
+| `AEGIS_ADMIN_USER` | `admin` | Admin console sign-in username |
+| `AEGIS_ADMIN_PASSWORD` | `dev-admin-password` | Admin console password (hashed with bcrypt at startup). Non-dev requires ≥ 12 chars and not the dev default |
+| `AEGIS_ADMIN_PASSWORD_HASH` | empty | Optional bcrypt hash (cost ≥ 10 recommended) used instead of `AEGIS_ADMIN_PASSWORD`; validated at startup |
+| `AEGIS_ENCRYPTION_KEY` | empty | Base64-encoded 32-byte AES-256-GCM key encrypting the UI-saved LLM token (`openssl rand -base64 32`). **Required outside dev**; in dev derived from `AEGIS_INTERNAL_SECRET` |
+| `AEGIS_SESSION_TTL` | `12h` | Admin session absolute lifetime |
+| `AEGIS_SESSION_IDLE_TIMEOUT` | `30m` | Admin session idle timeout |
+| `AEGIS_COOKIE_SECURE` | `auto` | `auto` (Secure on TLS or `X-Forwarded-Proto: https`), `true`, or `false` |
+| `AEGIS_LOGIN_MAX_ATTEMPTS` | `5` | Failures per `(IP, username)` before lockout |
+| `AEGIS_LOGIN_WINDOW` | `15m` | Lockout / counting window for failed logins |
 | `AEGIS_INTERNAL_SECRET` | `dev-internal-secret-change-me` | Shared secret for Go→Python and HMAC key for capability tokens |
 | `AEGIS_AGENT_RUNTIME_URL` | `http://127.0.0.1:8090` | Python runtime base URL |
 | `AEGIS_ALLOWED_REPOS` | empty | Comma-separated `owner/name` allowlist |
@@ -152,7 +161,51 @@ All variables are read by the **control plane** unless marked *agent runtime*.
 | `AEGIS_AGENT_HOST` / `AEGIS_AGENT_PORT` *(agent runtime)* | `127.0.0.1` / `8090` | Listen address |
 | `AEGIS_HTTP_TIMEOUT_SECONDS` *(agent runtime)* | `150` | httpx timeout for control-plane calls |
 
-## 6. Operations
+## 6. Admin console
+
+The React admin console is embedded in the control-plane binary (`internal/webui/dist`, built from `web/` with `npm run build`) and served at `http://<your-host>:8080/`. There is no separate frontend deployment.
+
+### Signing in
+
+1. Sign in at `/login` with `AEGIS_ADMIN_USER` / `AEGIS_ADMIN_PASSWORD` (or the password whose bcrypt hash is in `AEGIS_ADMIN_PASSWORD_HASH`). In dev mode the defaults are `admin` / `dev-admin-password`; **change them before any shared deployment**.
+2. After sign-in you get an `HttpOnly`, `SameSite=Strict` session cookie (Secure behind TLS / `X-Forwarded-Proto: https`) valid for `AEGIS_SESSION_TTL` with `AEGIS_SESSION_IDLE_TIMEOUT` idle expiry; the SPA keeps the session's CSRF token in memory and sends it as `X-Aegis-CSRF` on changes. Sign out revokes the session server-side.
+3. Five failed attempts for the same `(IP, username)` within `AEGIS_LOGIN_WINDOW` lock that pair out for the remainder of the window (even the right password returns 429 until it expires). Admin login events (`admin.login_succeeded`, `admin.login_failed`, `admin.login_rate_limited`) are in the audit table.
+
+If you want to store a hash instead of the plaintext password, generate a bcrypt hash (`$2a$`/`$2b$`, cost 12) with your usual tool (for example `htpasswd -bnBC 12 "" 'your-password'`, replacing a `$2y$` prefix with `$2a$`) and set `AEGIS_ADMIN_PASSWORD_HASH`; the server validates it at startup and refuses malformed hashes.
+
+### What you can configure (applies immediately, no restart)
+
+- **Repositories** (`Settings → Repositories`): add `owner/name` with an optional trigger label (default `AEGIS_TRIGGER_LABEL`) and default branch (default `main`); enable/disable; delete. Repositories seeded from `AEGIS_ALLOWED_REPOS` at startup and repositories added from the console share the same table. A repository that already has task history cannot be deleted (409) — disable it instead. The change takes effect for the next webhook/manual submission.
+- **Model provider & API token** (`Settings → Model provider & API token`): provider (`openrouter` or `openai`; `fake` only in dev), base URL, model id per role (Architect/Developer/QA), and the API token. Saving validates inputs, encrypts the token with AES-256-GCM using `AEGIS_ENCRYPTION_KEY`, writes it to the `settings` table and reconfigures the model gateway in place. Leaving the token field blank keeps the stored token (or the environment `AEGIS_MODEL_API_KEY` fallback). The stored token is never displayed by the API or the UI — only “configured (ends …last4)”; fill the field only to rotate it. Saved settings survive restarts and take precedence over `AEGIS_MODEL_*` environment values; clear them with `DELETE FROM settings WHERE key='model'` to return to environment defaults.
+- **Read-only views**: the Dashboard (counts, budget usage, 14-day runs/spend trend, task-status donut, per-agent model/tool activity, tool usage, live pipeline cards, recent runs) polls the API every 3 seconds. Runs and Run detail show the pipeline diagram, per-role activity, tool calls, artifacts (plan, developer result, QA checks/commands, policy report, PR) and the audit trail.
+- All console mutations are audited (`repo.added`, `repo.updated`, `repo.removed`, `settings.model_updated` with last4 only, never the token).
+
+### Encryption key lifecycle
+
+Generate the key once with `openssl rand -base64 32`, keep it in your secret manager alongside the database backups, and never rotate it casually: a UI-saved model token is encrypted with it. If the key changes, the control plane refuses to start with “decrypt stored API key: …”; either restore the old key or reset the `model` setting (`DELETE FROM settings WHERE key='model'`) and re-enter the token in the console.
+
+### Exploring the console locally
+
+```bash
+./scripts/ui-demo.sh     # or: make ui-demo
+# open http://127.0.0.1:18088/ → admin / dev-admin-password
+```
+
+This disposable stack (Postgres on 55434, API on 18088, internal on 18089, agent runtime on 18091) runs one real end-to-end pipeline and seeds several days of history plus an in-progress run so the charts and pipeline diagram are populated. Ctrl-C tears everything down.
+
+### Frontend development
+
+```bash
+cd web
+npm install
+npm run dev        # Vite on :5173, proxies /api, /healthz, /readyz, /metrics to a control plane on :8080
+npm test           # Vitest + Testing Library
+npm run build      # writes the bundle into internal/webui/dist (committed; embedded by go build)
+```
+
+The built bundle in `internal/webui/dist` is committed so `go build` produces a self-contained binary and the Go tests always serve the real UI; CI rebuilds it and fails if the committed output differs from the source.
+
+## 7. Operations
 
 ### Inspecting runs
 
@@ -195,7 +248,7 @@ To retry an issue after it reached a terminal state: remove and re-add the trigg
 - **Database backup**: back up Postgres (tasks, artifacts, audit, model/tool accounting, River jobs). The Docker Compose volume is `pgdata`.
 - **Logs**: control plane logs structured JSON (`AEGIS_ENV≠dev`); agent runtime logs uvicorn access logs and structured logger output. Neither logs secrets or tokens.
 
-## 7. Upgrades
+## 8. Upgrades
 
 1. Back up the database.
 2. Deploy the new control-plane binary/image; migrations are embedded and applied on startup (`schema_migrations` + River migrations).

@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "aegisforge-admin",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": ["scripts/ui-demo.sh"],
+      "port": 18088,
+      "url": "http://localhost:18088"
+    }
+  ]
+}

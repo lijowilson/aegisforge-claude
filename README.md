@@ -39,6 +39,37 @@ A human labels a GitHub issue in an approved repository. AegisForge plans the wo
 
 See [SECURITY.md](SECURITY.md) for the threat model and [ARCHITECTURE.md](ARCHITECTURE.md) for design details and how this iterates on the initial plan.
 
+## Admin console
+
+A React admin console is embedded in the control-plane binary and served at `http://<host>:8080/` — same origin as the API, no separate deployment.
+
+![Admin dashboard](docs/screenshots/admin-dashboard.png)
+
+- **Dashboard** (auto-refreshing every 3s): active runs, PRs opened, failed tasks, today’s spend against the daily budget, model/tool call counts; a 14-day runs & spend chart, a task-status donut, per-agent model/tool activity, tool usage, the live pipeline diagram for every in-progress run, and recent runs.
+- **Runs**: active/all filters and the current step, QA iterations, spend and PR link for every run.
+- **Run detail**: the agent pipeline diagram (Sandbox → Architect plan → Developer → QA review → Policy gate → Pull request) with the active or failed stage highlighted; per-role model usage and every brokered tool call; the plan, developer output, QA checks and executed test commands, policy report, PR card with the human-oversight notice; and the full audit trail.
+
+![Run detail](docs/screenshots/admin-run-detail.png)
+
+- **Settings**: add, enable/disable and remove repositories the platform listens to (trigger label, default branch per repo), and configure the model provider, base URL, per-role model ids and the LLM API token. Changes are validated, persisted and applied to the model gateway immediately — no restart.
+
+![Settings](docs/screenshots/admin-settings.png)
+
+**Authentication and secrets**
+
+- Sign-in uses a username and password verified with bcrypt (cost 12). Set `AEGIS_ADMIN_PASSWORD` (≥ 12 characters) or a pre-computed bcrypt `AEGIS_ADMIN_PASSWORD_HASH` outside dev; dev defaults are `admin` / `dev-admin-password`.
+- A successful sign-in issues an opaque 256-bit session token in an `HttpOnly`, `SameSite=Strict` (and `Secure` behind TLS) cookie. Only the token’s SHA-256 is stored, sessions expire after 12h or 30m idle, and sign-out revokes them.
+- Every state-changing request authenticated by cookie must carry the session’s CSRF token in `X-Aegis-CSRF`. Login attempts are rate-limited and locked out after 5 failures per 15 minutes. Responses carry a strict CSP and hardening headers.
+- The model API token is write-only: encrypted at rest with AES-256-GCM using `AEGIS_ENCRYPTION_KEY` (dev derives it from `AEGIS_INTERNAL_SECRET`), never returned by the API, shown only as “configured (ends …last4)”, and redacted from audit payloads.
+- Admin mutations are audited (`repo.added`, `repo.updated`, `repo.removed`, `settings.model_updated`, `admin.login_*`). The bearer `AEGIS_ADMIN_TOKEN` remains for the CLI/automation only.
+
+**Explore it locally** (seeded demo: one real completed pipeline plus historical and in-progress runs):
+
+```bash
+./scripts/ui-demo.sh           # or: make ui-demo
+# open http://127.0.0.1:18088/ and sign in with admin / dev-admin-password
+```
+
 ## Repository layout
 
 ```
@@ -51,16 +82,22 @@ internal/                 Go control plane (modular monolith)
   policy/                 Manifest parsing, path jail, diff gate, secret redaction, capability tokens
   sandbox/                Sandbox interface + hardened Docker implementation + in-memory test double
   github/                 GitHub REST client (App or PAT), fake client, webhook signature verification
-  store/                  PostgreSQL access layer and embedded migrations
+  store/                  PostgreSQL access layer and embedded migrations (+ admin sessions, settings, analytics queries)
+  adminauth/              bcrypt password check, hashed session tokens, CSRF tokens, login rate limiting
+  settings/               Encrypted runtime model settings (AES-256-GCM) applied to the gateway at runtime
+  webui/                  Embedded React admin console bundle (built from web/) + SPA handler
   agentclient/            Go half of the Go↔Python protocol
   audit/ metrics/ config/ app/ testutil/
+web/                      React + TypeScript + Vite admin console source, Vitest tests
 agent-runtime/            Python agent runtime (FastAPI): architect/developer/qa loops, prompts, tool schemas
-migrations/               SQL schema (tasks, runs, artifacts, audit, budget accounting, tokens)
+migrations/               SQL schema (tasks, runs, artifacts, audit, budget accounting, tokens, admin sessions, settings)
 docs/AGENT_PROTOCOL.md    Frozen Go↔Python contract
-docs/DEPLOYMENT.md        Production deployment, GitHub App setup, gVisor, operations, config reference
+docs/DEPLOYMENT.md        Production deployment, GitHub App setup, gVisor, admin console, operations, config reference
+docs/screenshots/         Admin console screenshots used in this README
 sandbox/Dockerfile        Sandbox workspace image (Go, Python, Node, git, make; offline at runtime)
 fixtures/                 E2E fixture repo, issue, and deterministic model script
 scripts/e2e-local.sh      Full local end-to-end demo (real Go, Python, Docker sandbox, Postgres; fake GitHub/LLM)
+scripts/ui-demo.sh        Seeded demo stack for exploring the admin console (admin / dev-admin-password)
 deploy/                   Control-plane container image
 docker-compose.yml        Postgres + control plane + agent runtime
 aegisforge.example.yaml   Example per-repository security manifest
@@ -109,10 +146,12 @@ Then, for each repository you onboard:
 
 All configuration is environment-driven; every variable is documented in [.env.example](.env.example) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Highlights:
 
-- `AEGIS_MODEL_PROVIDER=openrouter` (default) with `AEGIS_MODEL_API_KEY`; per-role models default to `anthropic/claude-opus-5-5`. Any OpenAI-compatible endpoint works via `openrouter`/`openai` + `AEGIS_MODEL_BASE_URL`.
+- `AEGIS_MODEL_PROVIDER=openrouter` (default) with `AEGIS_MODEL_API_KEY`; per-role models default to `anthropic/claude-opus-5-5`. Any OpenAI-compatible endpoint works via `openrouter`/`openai` + `AEGIS_MODEL_BASE_URL`. These environment defaults can be overridden at runtime from **Settings** in the admin console; the UI-saved token is encrypted at rest and takes precedence.
+- `AEGIS_ADMIN_USER`, `AEGIS_ADMIN_PASSWORD` (or bcrypt `AEGIS_ADMIN_PASSWORD_HASH`), `AEGIS_ENCRYPTION_KEY` (base64 32 bytes; required outside dev), `AEGIS_SESSION_TTL`, `AEGIS_SESSION_IDLE_TIMEOUT`, `AEGIS_COOKIE_SECURE`, `AEGIS_LOGIN_MAX_ATTEMPTS`, `AEGIS_LOGIN_WINDOW` — admin console authentication and settings encryption.
+- `AEGIS_ALLOWED_REPOS` seeds repositories at startup; **Settings** in the admin console adds, disables and removes them at runtime.
 - `AEGIS_RUN_BUDGET_USD`, `AEGIS_MAX_MODEL_CALLS_PER_RUN`, `AEGIS_DAILY_BUDGET_USD`, `AEGIS_MAX_TASKS_PER_ACTOR_PER_HOUR`, `AEGIS_MAX_CONCURRENT_RUNS_PER_REPO`, `AEGIS_MAX_CONCURRENT_RUNS`.
 - `AEGIS_SANDBOX_RUNTIME=runsc` to run every sandbox under gVisor.
-- `AEGIS_ENV=production` refuses weak/default secrets, missing webhook secret, or missing model key.
+- `AEGIS_ENV=production` refuses weak/default secrets (admin token, admin password, internal secret), a missing encryption key, a missing webhook secret, or a missing model key.
 
 ## Testing
 
@@ -131,7 +170,11 @@ AEGIS_TEST_DOCKER=1 go test ./internal/sandbox -run TestDockerSandboxLifecycle -
 # Python agent runtime tests
 make venv && make test-python
 
-# Everything, including the full-stack demo
+# Admin console tests (Vitest + Testing Library) and bundle build
+cd web && npm ci && npm test && npm run build
+
+# Everything, including the full-stack demo (now also exercises the admin
+# console API: login, CSRF, repo CRUD, encrypted model settings and analytics)
 ./scripts/e2e-local.sh
 ```
 
@@ -141,10 +184,14 @@ make venv && make test-python
 |---|---|---|
 | Public | `POST /webhooks/github` | GitHub HMAC-SHA256 (`X-Hub-Signature-256`) |
 | Public | `GET /healthz`, `GET /readyz`, `GET /metrics` | none |
-| Admin | `POST /api/v1/tasks` `{repo, issue_number, title?, body?, base_ref?}` | `Authorization: Bearer <AEGIS_ADMIN_TOKEN>` |
-| Admin | `GET /api/v1/tasks/{id}`, `GET /api/v1/runs/{id}` | admin token |
-| Admin | `GET /api/v1/runs/{id}/artifacts`, `GET /api/v1/runs/{id}/audit` | admin token |
-| Admin | `GET /api/v1/pull-requests` (fake GitHub mode only) | admin token |
+| Public | `GET /` and client routes | embedded React admin console (sign in required for data) |
+| Auth | `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/session` | password → HttpOnly session cookie + CSRF token |
+| Admin | `POST /api/v1/tasks` `{repo, issue_number, title?, body?, base_ref?}` | bearer admin token **or** session cookie (+ `X-Aegis-CSRF` on mutations) |
+| Admin | `GET /api/v1/tasks/{id}`, `GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/activity` | admin token or session + CSRF |
+| Admin | `GET /api/v1/runs/{id}/artifacts`, `GET /api/v1/runs/{id}/audit`, `GET /api/v1/overview` | admin token or session |
+| Admin | `GET|POST /api/v1/repos`, `PATCH|DELETE /api/v1/repos/{id}` | admin token or session + CSRF |
+| Admin | `GET|PUT /api/v1/settings/model` (token is write-only) | admin token or session + CSRF |
+| Admin | `GET /api/v1/pull-requests` (fake GitHub mode only) | admin token or session |
 | Internal (`:8081`, keep private) | `POST /internal/v1/runs/{run_id}/model/complete` | per-run capability token |
 | Internal | `POST /internal/v1/runs/{run_id}/tools/execute` | per-run capability token |
 
@@ -156,4 +203,4 @@ A **Go modular monolith** is the trusted control plane: it owns state, schedulin
 
 ## Status
 
-P0 implementation: Architect → Developer → QA pipeline, GitHub webhook and manual triggers, PR publishing, policy gate, budgets, audit, metrics, gVisor-ready Docker sandbox, deterministic local E2E. See [ARCHITECTURE.md](ARCHITECTURE.md#roadmap) for planned next steps (live dashboard, GitHub App onboarding flow, richer sandbox images with vendored dependency caches, multi-provider native clients, approval gates per risk tier).
+P0 implementation: Architect → Developer → QA pipeline, GitHub webhook and manual triggers, PR publishing, policy gate, budgets, audit, metrics, gVisor-ready Docker sandbox, deterministic local E2E — plus the embedded React admin console (session auth + CSRF, repo allowlist management, encrypted runtime model/token settings, live dashboard with pipeline diagrams, per-agent activity and 14-day charts, detailed run artifacts and audit timeline). See [ARCHITECTURE.md](ARCHITECTURE.md#roadmap) for planned next steps (GitHub App onboarding flow, richer sandbox images with vendored dependency caches, native multi-provider clients, approval gates per risk tier, signed commits/provenance).

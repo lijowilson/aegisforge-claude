@@ -53,6 +53,8 @@ type Repo struct {
 	DefaultBranch string
 	Manifest      []byte
 	ManifestSHA   *string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // Task is one unit of accepted work: a GitHub issue at a pinned base commit.
