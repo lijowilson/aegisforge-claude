@@ -1,0 +1,44 @@
+# Example per-repository security manifest. Copy to `aegisforge.yaml` at the
+# root of an allowlisted repository. AegisForge reads it from the trusted base
+# commit (never from the agent's working tree) and always protects it from
+# modification. Platform hard limits cap every value below.
+version: 1
+
+# Commands the agents may execute inside the isolated sandbox. Each entry is an
+# argv prefix: the agent may append arguments but cannot change the binary or
+# subcommand. Shells, interpreters-as-launchers, git, curl/wget, package
+# managers' network operations, etc. are banned by platform policy regardless
+# of what is listed here. The sandbox has NO network access.
+commands:
+  allow:
+    - ["go", "test"]
+    - ["go", "build"]
+    - ["go", "vet"]
+    - ["pytest"]
+  max_timeout_seconds: 180   # capped at 300
+  max_output_bytes: 40000    # capped at 100000
+
+# Commands the QA agent should run to verify the change. Each MUST also be
+# allowed by commands.allow above.
+test_commands:
+  - ["go", "test", "./..."]
+  - ["go", "vet", "./..."]
+
+# Paths the agents may never create, modify or delete. Platform-protected
+# paths (.github/**, .git/**, aegisforge.yaml, **/CODEOWNERS) are always added.
+protected_paths:
+  - ".github/**"
+  - "aegisforge.yaml"
+  - "go.mod"
+  - "go.sum"
+
+# Paths the final diff may touch (the automated policy gate rejects anything
+# else before a pull request is opened).
+allowed_paths:
+  - "**"   # doublestar globs; narrow this (e.g. ["src/**", "tests/**"]) to scope changes further
+
+# Size limits enforced by the policy gate and tool broker.
+limits:
+  max_files: 15          # capped at 100
+  max_changed_lines: 800 # capped at 10000
+  max_file_bytes: 262144 # capped at 2097152

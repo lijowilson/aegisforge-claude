@@ -1,0 +1,9 @@
+.git
+bin
+.e2e-logs
+.env
+*.log
+agent-runtime/.venv
+agent-runtime/.pytest_cache
+agent-runtime/aegis_agent.egg-info
+**/__pycache__

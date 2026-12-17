@@ -1,0 +1,69 @@
+# AegisForge full stack: Postgres + Go control plane + Python agent runtime.
+#
+#   cp .env.example .env    # fill in secrets and repository allowlist
+#   docker build -t aegisforge/sandbox:local sandbox/
+#   docker compose up --build
+#
+# The control plane mounts the Docker socket because it is the trusted plane
+# that launches one hardened, network-less sandbox container per run. The
+# Python runtime has no credentials and runs read-only with dropped caps.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis
+      POSTGRES_DB: aegis
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  agent-runtime:
+    build:
+      context: ./agent-runtime
+    environment:
+      # The ONLY secret the agent runtime knows: the shared secret for the
+      # Go -> Python invoke call. It never receives model or GitHub keys.
+      AEGIS_INVOKE_SECRET: ${AEGIS_INTERNAL_SECRET:?set AEGIS_INTERNAL_SECRET in .env}
+      AEGIS_CONTROL_PLANE_URL: http://controlplane:8081
+      AEGIS_AGENT_HOST: 0.0.0.0
+      AEGIS_AGENT_PORT: "8090"
+      AEGIS_HTTP_TIMEOUT_SECONDS: "150"
+    expose:
+      - "8090"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m
+    restart: unless-stopped
+
+  controlplane:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.controlplane
+    env_file:
+      - .env
+    environment:
+      AEGIS_DATABASE_URL: postgres://aegis:aegis@postgres:5432/aegis?sslmode=disable
+      AEGIS_AGENT_RUNTIME_URL: http://agent-runtime:8090
+      AEGIS_LISTEN_ADDR: 0.0.0.0:8080
+      AEGIS_INTERNAL_LISTEN_ADDR: 0.0.0.0:8081
+      AEGIS_SANDBOX_IMAGE: aegisforge/sandbox:local
+    ports:
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

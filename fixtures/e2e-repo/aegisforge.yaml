@@ -1,0 +1,27 @@
+# Repository security manifest for the AegisForge E2E fixture.
+# It is read from the trusted base commit and is protected from modification.
+version: 1
+
+commands:
+  allow:
+    - ["go", "test"]
+    - ["go", "build"]
+    - ["go", "vet"]
+  max_timeout_seconds: 120
+  max_output_bytes: 40000
+
+test_commands:
+  - ["go", "test", "./..."]
+  - ["go", "vet", "./..."]
+
+protected_paths:
+  - ".github/**"
+  - "aegisforge.yaml"
+
+allowed_paths:
+  - "**"
+
+limits:
+  max_files: 10
+  max_changed_lines: 400
+  max_file_bytes: 262144

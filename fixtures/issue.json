@@ -1,0 +1,5 @@
+{
+  "number": 1,
+  "title": "Add a Multiply function to package calc",
+  "body": "Please add `Multiply(a, b int) int` to package calc, document it, and add table-driven tests covering positive, negative and zero values."
+}

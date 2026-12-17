@@ -1,0 +1,26 @@
+# Build output
+bin/
+dist/
+*.test
+*.out
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime logs / E2E artefacts
+.e2e-logs/
+*.log
+
+# Python
+**/.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/*.egg-info/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
